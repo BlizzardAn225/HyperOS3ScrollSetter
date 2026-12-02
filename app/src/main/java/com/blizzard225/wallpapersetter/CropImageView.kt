@@ -21,6 +21,8 @@ class CropImageView @JvmOverloads constructor(
     private var aspectRatio: Float? = null
     // 待应用的裁剪框（0..1 源图比例）：由外部设置，在 onDraw（imageRect 就绪）时落位
     private var pendingCropFractions: RectF? = null
+    var cropEditVersion = 0
+        private set
 
     private var isDragging = false
     private var isResizing = false
@@ -163,9 +165,11 @@ class CropImageView @JvmOverloads constructor(
                     val clampedLeft = max(imageRect.left, min(newLeft, imageRect.right - cropRect.width()))
                     val clampedTop = max(imageRect.top, min(newTop, imageRect.bottom - cropRect.height()))
                     cropRect.offset(clampedLeft - cropRect.left, clampedTop - cropRect.top)
+                    cropEditVersion++
                     invalidate()
                 } else if (isResizing) {
                     resizeCropRect(dx, dy)
+                    cropEditVersion++
                     invalidate()
                 }
             }
@@ -340,6 +344,8 @@ class CropImageView @JvmOverloads constructor(
 
     fun setAspectRatio(ratio: Float?) {
         aspectRatio = ratio
+        pendingCropFractions = null
+        cropEditVersion++
         if (!imageRect.isEmpty) {
             resetCropRect()
             invalidate()

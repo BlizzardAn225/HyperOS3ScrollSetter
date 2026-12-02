@@ -8,6 +8,17 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Android 11+ 包可见性：相册选片路由（锁屏编辑器选片契约）+
+         壁纸服务直调（tx26/tx27，未激活路线 bind com.miui.miwallpaper） -->
+    <queries>
+        <package android:name="com.miui.gallery" />
+        <package android:name="com.miui.miwallpaper" />
+        <intent>
+            <action android:name="android.intent.action.GET_CONTENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="true"
         android:icon="@mipmap/logo"

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="wallpaper_preview_bottom_margin">0dp</dimen>
+    <dimen name="wallpaper_video_preview_height">200dp</dimen>
+    <string name="host_system_version_label">选择设备运行的系统版本</string>
+</resources>

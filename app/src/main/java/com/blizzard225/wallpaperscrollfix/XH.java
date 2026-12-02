@@ -9,7 +9,7 @@ import java.lang.reflect.Method;
  * 语义与旧 XposedHelpers 对齐（失败抛 RuntimeException，调用方本就 catch Throwable）。
  *
  * 注意交接文档 §3.1 的坑：callMethod 系列在实参含 null 时无法可靠推断重载，
- * 此类场景必须走带 Class[] 的精确变体（见 callMethodExact/callStaticMethodExact）。
+ * 此类场景必须走带 Class[] 的精确变体（见 callMethodExact）。
  */
 final class XH {
 
@@ -87,18 +87,6 @@ final class XH {
 
     static Object callStaticMethod(Class<?> clazz, String methodName, Object... args) {
         Method m = findBestMatchMethod(clazz, methodName, args);
-        try {
-            return m.invoke(null, args);
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            throw new RuntimeException(e.getCause() != null ? e.getCause() : e);
-        } catch (IllegalAccessException e) {
-            throw new RuntimeException(e);
-        }
-    }
-
-    static Object callStaticMethodExact(Class<?> clazz, String methodName,
-            Class<?>[] parameterTypes, Object... args) {
-        Method m = findMethodExact(clazz, methodName, parameterTypes);
         try {
             return m.invoke(null, args);
         } catch (java.lang.reflect.InvocationTargetException e) {

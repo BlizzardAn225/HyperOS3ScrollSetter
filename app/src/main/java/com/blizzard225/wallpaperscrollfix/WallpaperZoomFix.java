@@ -50,9 +50,6 @@ import io.github.libxposed.api.XposedInterface;
  *      如 WMS:2470）。hook1 记动画拷贝的层 id，hook2 按窗口 SC 层 id 取记录；
  *      层重建（relayout）后 id 换代 ⇒ 旧记录失配不干预，等新动画写入匹配记录
  *      ——杜绝 v3 的"hash 继承复活"漏洞；toString() 解析 key 一并退役。
- *   5. 诊断日志（cap）：尾帧窗口（z≈1 且 z_w≠1 且框架真写了位置）；offset
- *      稳定但动画 t_anim 与所选 offset 字段发散 >1px（手机横屏 mPortrait* 冻结
- *      类问题，mi17u 验证用）。
  *
  * 现代 API（102）改写说明：旧 before/after 双段 hook 的 setObjectExtra 快照，
  * 改为拦截器内 chain.proceed() 两侧的局部变量；proceed 抛出的原方法异常照常
@@ -74,15 +71,19 @@ public class WallpaperZoomFix {
     private static final Map<String, AnimWrite> sAnimWrites = new HashMap<>();
     private static int sFixupLogCount = 0;
     private static int sEventLogCount = 0;
+    
+    // 锁屏offset缓存（息屏显示跳变修复）
+    private static volatile int sLockscreenOffsetX = 0;
+    private static volatile int sLockscreenOffsetY = 0;
+    private static volatile boolean sIsKeyguardShowing = false;
+    private static volatile boolean sLockscreenOffsetCaptured = false;
 
     private static final class AnimWrite {
         float z;            // 记录语义：该层矩阵当前烘焙的 zoom（相对 hScale 基线）
         final float px;     // P = parentFrame 中心 × pivot（动画侧）
         final float py;
-        final int tAnimX;   // 动画本帧使用的 t_anim（诊断用）
+        final int tAnimX;   // 动画本帧使用的 t_anim（状态日志用）
         final int tAnimY;
-        int lastAppliedTx;  // 上次覆盖所用 offset（诊断：区分滚动变化与结构性发散）
-        int lastAppliedTy;
 
         AnimWrite(float z, float px, float py, int tAnimX, int tAnimY) {
             this.z = z;
@@ -99,11 +100,12 @@ public class WallpaperZoomFix {
         hookWmsPositionWrite(classLoader);
         hookZoomChannelChange(classLoader);
         hookMatrixRewrite(classLoader);
+        hookKeyguardStateTracking(classLoader);
     }
 
     // 复刻 WallpaperController.java:79 的 IS_FOLD_OR_TABLET_DEVICE 判定，
     // 决定 t 用 mXOffset/mYOffset（平板/折叠，:880）还是 mPortrait*（手机，:875）
-    private static boolean detectFoldOrTablet(ClassLoader classLoader) {
+    static boolean detectFoldOrTablet(ClassLoader classLoader) {
         try {
             Class<?> sp = XH.findClass("android.os.SystemProperties", classLoader);
             int type = (Integer) XH.callStaticMethod(sp, "getInt",
@@ -237,30 +239,27 @@ public class WallpaperZoomFix {
                         return result; // 层换代后旧记录失配：不干预，等新动画写入匹配记录
                     }
                     float zw = XH.getFloatField(win, "mWallpaperScale");
-                    // 诊断：尾帧窗口——z≈1 而通道≠1，v3 的 |z-1| 判据在此漏补
-                    if (Math.abs(write.z - 1.0f) < Z_EPSILON
-                            && Math.abs(zw - 1.0f) >= Z_EPSILON) {
-                        logEvent("tail window: z≈1 ch=" + zw + " layer=L" + layerId);
-                    }
                     // 与框架一致（含驻留态/完成态）不干预
                     if (Math.abs(write.z - zw) < Z_EPSILON) {
                         return result;
                     }
-                    int tx = sFoldOrTabletDevice
-                            ? XH.getIntField(win, "mXOffset")
-                            : XH.getIntField(win, "mPortraitXOffset");
-                    int ty = sFoldOrTabletDevice
-                            ? XH.getIntField(win, "mYOffset")
-                            : XH.getIntField(win, "mPortraitYOffset");
-                    // 诊断：offset 没动但动画 t_anim 发散（结构性，非滚动）
-                    if (tx == write.lastAppliedTx && ty == write.lastAppliedTy
-                            && (Math.abs(write.tAnimX - tx) > 1
-                            || Math.abs(write.tAnimY - ty) > 1)) {
-                        logEvent("t_anim (" + write.tAnimX + ", " + write.tAnimY
-                                + ") diverges from offset (" + tx + ", " + ty + ")");
+
+                    // 息屏显示offset修复：锁屏期间首次捕获实际offset，之后用缓存；
+                    // 非锁屏直接读实时offset
+                    int tx, ty;
+                    if (sIsKeyguardShowing && sLockscreenOffsetCaptured) {
+                        tx = sLockscreenOffsetX;
+                        ty = sLockscreenOffsetY;
+                    } else {
+                        int[] offsets = readOffsets(win);
+                        tx = offsets[0];
+                        ty = offsets[1];
+                        if (sIsKeyguardShowing) {
+                            sLockscreenOffsetX = tx;
+                            sLockscreenOffsetY = ty;
+                            sLockscreenOffsetCaptured = true;
+                        }
                     }
-                    write.lastAppliedTx = tx;
-                    write.lastAppliedTy = ty;
                     float x = write.z * tx + (1.0f - write.z) * write.px;
                     float y = write.z * ty + (1.0f - write.z) * write.py;
                     transaction.setPosition(surface, x, y);
@@ -371,6 +370,44 @@ public class WallpaperZoomFix {
         }
     }
 
+    // ================================================================
+    // 锁屏状态追踪（息屏显示跳变修复）：
+    // 追踪 keyguard 显示状态。进入锁屏时准备捕获offset，退出锁屏时清空捕获标记。
+    // ================================================================
+    private static void hookKeyguardStateTracking(ClassLoader classLoader) {
+        XposedInterface xp = MainHook.xposed();
+        try {
+            // Hook DisplayContent 的 keyguard 状态查询方法
+            java.lang.reflect.Method m = XH.findMethodExact(
+                    XH.findClass("com.android.server.wm.DisplayContent", classLoader),
+                    "isKeyguardLockedOrAodShowing");
+            xp.hook(m).intercept(chain -> {
+                Object result = chain.proceed();
+                try {
+                    boolean isShowing = Boolean.TRUE.equals(result);
+                    if (sIsKeyguardShowing != isShowing) {
+                        boolean wasShowing = sIsKeyguardShowing;
+                        sIsKeyguardShowing = isShowing;
+                        
+                        if (!isShowing && wasShowing) {
+                            // 退出锁屏：清空捕获标记，下次进入锁屏时重新捕获
+                            sLockscreenOffsetCaptured = false;
+                            MainHook.log(TAG + "[ZoomFix]: keyguard dismissed, cleared offset capture");
+                        } else if (isShowing && !wasShowing) {
+                            MainHook.log(TAG + "[ZoomFix]: keyguard showing, will capture offset on next render");
+                        }
+                    }
+                } catch (Throwable t) {
+                    MainHook.logError(TAG + "[ZoomFix]: hookKeyguardStateTracking update failed", t);
+                }
+                return result;
+            });
+            MainHook.log(TAG + "[ZoomFix]: Hook DisplayContent.isKeyguardLockedOrAodShowing OK");
+        } catch (Throwable t) {
+            MainHook.logError(TAG + "[ZoomFix]: Hook keyguard state tracking failed", t);
+        }
+    }
+
     // 矩阵线性被框架重写后的记录再定基：z := mWallpaperScale（新烘焙值）
     private static void rebasedRecord(Object win, float newScale, String reason) {
         SurfaceControl surface = (SurfaceControl) XH.getObjectField(win, "mSurfaceControl");
@@ -399,6 +436,17 @@ public class WallpaperZoomFix {
         } catch (Throwable t) {
             return false; // 判定不了按非延后处理（宁可多干预，不漏补）
         }
+    }
+
+    // t 取与动画同源的 offset 字段：平板/折叠 mX/mYOffset，手机 mPortrait*
+    private static int[] readOffsets(Object win) {
+        int tx = sFoldOrTabletDevice
+                ? XH.getIntField(win, "mXOffset")
+                : XH.getIntField(win, "mPortraitXOffset");
+        int ty = sFoldOrTabletDevice
+                ? XH.getIntField(win, "mYOffset")
+                : XH.getIntField(win, "mPortraitYOffset");
+        return new int[]{tx, ty};
     }
 
     private static int getLayerId(SurfaceControl surface) {
