@@ -1,19 +1,23 @@
 package com.blizzard225.wallpapersetter
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.text.TextWatcher
 import android.view.View
-import android.widget.Toast
-import com.google.android.material.checkbox.MaterialCheckBox
+import android.widget.RadioGroup
+import android.widget.TextView
 import com.google.android.material.textfield.TextInputEditText
 
 /**
- * 宿主设备卡片：HyperOS3 / HyperOS4 互斥勾选，初次安装无勾选。
- * 模块模式：勾选/变更后提示需要重启壁纸APP（模块按宿主版本应用对应 Hook 逻辑）；
- * Shizuku 模式：勾选后立即生效。
+ * 宿主设备卡片：HyperOS3 / HyperOS4、设备类型（手机/平板）、平板分辨率
+ * （预设/自定义）三组圆形单选，初次安装无选择。
+ * 模块模式：选择/变更后提示需要重启壁纸APP（模块按宿主版本应用对应 Hook 逻辑）；
+ * Shizuku 模式：选择后立即生效。
  * HyperOS4 下展开设备类型（平板/手机）：
- *   手机 → Shizuku 不执行逆运算扩展；平板 → 需勾选预设分辨率 3200×2136 或输入分辨率。
+ *   手机 → Shizuku 不执行逆运算扩展；平板 → 需选预设分辨率 3200×2136 或输入分辨率。
  */
 class HostSystemConfig(
     private val activity: Activity,
@@ -44,82 +48,80 @@ class HostSystemConfig(
     var tabletResH = 2136
         private set
 
-    private var updatingHostUi = false
-    private var updatingDeviceUi = false
     private lateinit var editResWidth: TextInputEditText
     private lateinit var editResHeight: TextInputEditText
+    private var hostStateReceiver: BroadcastReceiver? = null
+    private var detectedHostSystem = 0
 
     fun setup() {
-        // 防御：若当前布局变体缺少宿主设备卡片则跳过，避免 findViewById 空指针
-        if (activity.findViewById<View?>(R.id.hostSystemCard) == null) return
-        val cbHostOs3 = activity.findViewById<MaterialCheckBox>(R.id.cbHostOs3)
-        val cbHostOs4 = activity.findViewById<MaterialCheckBox>(R.id.cbHostOs4)
-        val cbDevicePhone = activity.findViewById<MaterialCheckBox>(R.id.cbDevicePhone)
-        val cbDeviceTablet = activity.findViewById<MaterialCheckBox>(R.id.cbDeviceTablet)
-        val cbResPreset = activity.findViewById<MaterialCheckBox>(R.id.cbResPreset)
+        val rgHost = activity.findViewById<RadioGroup>(R.id.rgHost)
+        val rgDevice = activity.findViewById<RadioGroup>(R.id.rgDevice)
+        val rgRes = activity.findViewById<RadioGroup>(R.id.rgRes)
         editResWidth = activity.findViewById(R.id.editResWidth)
         editResHeight = activity.findViewById(R.id.editResHeight)
 
         val prefs = activity.getSharedPreferences(HOST_PREFS, Context.MODE_PRIVATE)
-        hostSystem = try {
-            prefs.getInt(HOST_KEY, 0)
-        } catch (e: Exception) {
-            0
-        }
-        deviceType = try {
-            prefs.getInt(DEVICE_KEY, 0)
-        } catch (e: Exception) {
-            0
-        }
-        tabletPreset = try {
-            prefs.getBoolean(TABLET_PRESET_KEY, true)
-        } catch (e: Exception) {
-            true
-        }
-        tabletResW = try {
-            prefs.getInt(TABLET_RES_W_KEY, 3200)
-        } catch (e: Exception) {
-            3200
-        }
-        tabletResH = try {
-            prefs.getInt(TABLET_RES_H_KEY, 2136)
-        } catch (e: Exception) {
-            2136
-        }
+        hostSystem = prefs.getInt(HOST_KEY, 0)
+        deviceType = prefs.getInt(DEVICE_KEY, 0)
+        tabletPreset = prefs.getBoolean(TABLET_PRESET_KEY, true)
+        tabletResW = prefs.getInt(TABLET_RES_W_KEY, 3200)
+        tabletResH = prefs.getInt(TABLET_RES_H_KEY, 2136)
 
-        updatingHostUi = true
-        cbHostOs3.isChecked = hostSystem == 3
-        cbHostOs4.isChecked = hostSystem == 4
-        updatingHostUi = false
-        updatingDeviceUi = true
-        cbDevicePhone.isChecked = deviceType == DEVICE_PHONE
-        cbDeviceTablet.isChecked = deviceType == DEVICE_TABLET
-        cbResPreset.isChecked = tabletPreset
-        updatingDeviceUi = false
+        when (hostSystem) {
+            3 -> rgHost.check(R.id.rbHostOs3)
+            4 -> rgHost.check(R.id.rbHostOs4)
+            else -> rgHost.clearCheck()
+        }
+        when (deviceType) {
+            DEVICE_PHONE -> rgDevice.check(R.id.rbDevicePhone)
+            DEVICE_TABLET -> rgDevice.check(R.id.rbDeviceTablet)
+            else -> rgDevice.clearCheck()
+        }
+        rgRes.check(if (tabletPreset) R.id.rbResPreset else R.id.rbResCustom)
         if (editResWidth.text.isNullOrBlank()) editResWidth.setText(tabletResW.toString())
         if (editResHeight.text.isNullOrBlank()) editResHeight.setText(tabletResH.toString())
         applyVisibility()
 
-        cbHostOs3.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingHostUi) return@setOnCheckedChangeListener
-            setHostSystem(if (isChecked) 3 else 0)
+        // 只有模块模式使用壁纸进程回传的系统版本。
+        hostStateReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!isModuleActive() || intent == null) return
+                detectedHostSystem = when (intent.getIntExtra("host_os4", -1)) {
+                    0 -> 3
+                    1 -> 4
+                    else -> 0
+                }
+                updateHostWorkingText(detectedHostSystem)
+            }
         }
-        cbHostOs4.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingHostUi) return@setOnCheckedChangeListener
-            setHostSystem(if (isChecked) 4 else 0)
+        val stateFilter = IntentFilter(AppContracts.ACTION_WALLPAPER_STATE)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            activity.registerReceiver(hostStateReceiver, stateFilter, Context.RECEIVER_EXPORTED)
+        } else {
+            activity.registerReceiver(hostStateReceiver, stateFilter)
         }
-        cbDevicePhone.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingDeviceUi) return@setOnCheckedChangeListener
-            setDeviceType(if (isChecked) DEVICE_PHONE else 0)
+
+        rgHost.setOnCheckedChangeListener { _, checkedId ->
+            setHostSystem(
+                when (checkedId) {
+                    R.id.rbHostOs3 -> 3
+                    R.id.rbHostOs4 -> 4
+                    else -> 0
+                }
+            )
         }
-        cbDeviceTablet.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingDeviceUi) return@setOnCheckedChangeListener
-            setDeviceType(if (isChecked) DEVICE_TABLET else 0)
+        rgDevice.setOnCheckedChangeListener { _, checkedId ->
+            setDeviceType(
+                when (checkedId) {
+                    R.id.rbDevicePhone -> DEVICE_PHONE
+                    R.id.rbDeviceTablet -> DEVICE_TABLET
+                    else -> 0
+                }
+            )
         }
-        cbResPreset.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingDeviceUi) return@setOnCheckedChangeListener
-            tabletPreset = isChecked
-            prefs.edit().putBoolean(TABLET_PRESET_KEY, isChecked).apply()
+        rgRes.setOnCheckedChangeListener { _, checkedId ->
+            tabletPreset = checkedId == R.id.rbResPreset
+            prefs.edit().putBoolean(TABLET_PRESET_KEY, tabletPreset).apply()
             applyVisibility()
         }
         editResWidth.addTextChangedListener(object : TextWatcher {
@@ -143,14 +145,22 @@ class HostSystemConfig(
     }
 
     fun applyVisibility() {
+        val moduleActive = isModuleActive()
+        if (!moduleActive) detectedHostSystem = 0
+        updateHostWorkingText(if (moduleActive) detectedHostSystem else hostSystem)
+
         // 设备类型/分辨率子选项仅在 HyperOS4 + Shizuku 免Root 模式下显示（模块模式不显示）
+        val showOs4Options = hostSystem == 4 && !moduleActive
         activity.findViewById<View?>(R.id.os4OptionsLayout)?.visibility =
-            if (hostSystem == 4 && !isModuleActive()) View.VISIBLE else View.GONE
-        // 平板：显示分辨率区块（预设勾选框 + 手输行），预设勾选时隐藏手输行
+            if (showOs4Options) View.VISIBLE else View.GONE
+        // 平板：显示分辨率区块（预设/自定义单选 + 手输行），自定义时显示手输行
         activity.findViewById<View?>(R.id.tabletResLayout)?.visibility =
-            if (hostSystem == 4 && !isModuleActive() && deviceType == DEVICE_TABLET)
+            if (showOs4Options && deviceType == DEVICE_TABLET)
                 View.VISIBLE else View.GONE
         activity.findViewById<View?>(R.id.tabletCustomResLayout)?.visibility =
+            if (tabletPreset) View.GONE else View.VISIBLE
+        // 提示文案仅在“自定义”分辨率时显示；预设 3200×2136 时隐藏
+        activity.findViewById<View?>(R.id.tvTabletResHint)?.visibility =
             if (tabletPreset) View.GONE else View.VISIBLE
     }
 
@@ -162,7 +172,7 @@ class HostSystemConfig(
         val h = if (this::editResHeight.isInitialized)
             editResHeight.text?.toString()?.toIntOrNull() ?: 0 else 0
         if (w <= 0 || h <= 0) {
-            Toast.makeText(activity, "请勾选或输入屏幕分辨率", Toast.LENGTH_LONG).show()
+            AppToasts.show(activity, "请选择或输入屏幕分辨率")
             return null
         }
         return intArrayOf(w, h)
@@ -171,26 +181,23 @@ class HostSystemConfig(
     private fun setHostSystem(host: Int) {
         if (hostSystem == host) return
         hostSystem = host
-        updatingHostUi = true
-        activity.findViewById<MaterialCheckBox>(R.id.cbHostOs3).isChecked = host == 3
-        activity.findViewById<MaterialCheckBox>(R.id.cbHostOs4).isChecked = host == 4
-        updatingHostUi = false
         try {
             activity.getSharedPreferences(HOST_PREFS, Context.MODE_PRIVATE)
                 .edit().putInt(HOST_KEY, host).apply()
         } catch (e: Exception) {
         }
         applyVisibility()
-        onHostSystemChanged(host)
+        val name = hostSystemName(host) ?: return
+        if (isModuleActive()) {
+            AppToasts.show(activity, "重启「壁纸」后生效")
+        } else {
+            AppToasts.show(activity, "宿主系统已选择 $name，设置壁纸时立即生效")
+        }
     }
 
     private fun setDeviceType(type: Int) {
         if (deviceType == type) return
         deviceType = type
-        updatingDeviceUi = true
-        activity.findViewById<MaterialCheckBox>(R.id.cbDevicePhone).isChecked = type == DEVICE_PHONE
-        activity.findViewById<MaterialCheckBox>(R.id.cbDeviceTablet).isChecked = type == DEVICE_TABLET
-        updatingDeviceUi = false
         try {
             activity.getSharedPreferences(HOST_PREFS, Context.MODE_PRIVATE)
                 .edit().putInt(DEVICE_KEY, type).apply()
@@ -199,20 +206,25 @@ class HostSystemConfig(
         applyVisibility()
     }
 
-    private fun onHostSystemChanged(host: Int) {
-        val name = when (host) {
-            3 -> "HyperOS3"
-            4 -> "HyperOS4"
-            else -> null
-        }
-        if (name == null) {
-            Toast.makeText(activity, "已清除宿主系统选择", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (isModuleActive()) {
-            Toast.makeText(activity, "重启「壁纸」APP 后生效", Toast.LENGTH_LONG).show()
-        } else {
-            Toast.makeText(activity, "宿主系统已选择 $name，设置壁纸时立即生效", Toast.LENGTH_SHORT).show()
+    private fun updateHostWorkingText(version: Int) {
+        val tv = activity.findViewById<TextView?>(R.id.tvHostWorking) ?: return
+        val name = hostSystemName(version) ?: "未选择"
+        tv.text = "当前工作在 $name"
+    }
+
+    private fun hostSystemName(version: Int): String? = when (version) {
+        3 -> "HyperOS3"
+        4 -> "HyperOS4"
+        else -> null
+    }
+
+    fun teardown() {
+        hostStateReceiver?.let {
+            try {
+                activity.unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+            hostStateReceiver = null
         }
     }
 }

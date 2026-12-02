@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.google.android.material.card.MaterialCardView
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/previewCard"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginBottom="@dimen/wallpaper_preview_bottom_margin"
+    app:cardCornerRadius="18dp"
+    app:cardElevation="0dp"
+    app:strokeWidth="0dp"
+    app:cardBackgroundColor="?attr/colorSurfaceVariant">
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:minHeight="200dp">
+
+        <com.blizzard225.wallpapersetter.CropImageView
+            android:id="@+id/cropImageView"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:adjustViewBounds="true"
+            android:contentDescription="壁纸预览" />
+
+        <!-- 视频模式预览：静音循环播放（不可交互），按视频画幅自适应高度 -->
+        <com.blizzard225.wallpapersetter.VideoPreviewView
+            android:id="@+id/videoPreview"
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/wallpaper_video_preview_height"
+            android:visibility="gone"
+            android:contentDescription="视频壁纸预览" />
+
+        <LinearLayout
+            android:id="@+id/previewPlaceholder"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:orientation="vertical"
+            android:gravity="center">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="🖼️"
+                android:textSize="40sp"
+                android:layout_marginBottom="10dp" />
+
+            <TextView
+                android:id="@+id/tvPreviewHint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="尚未选择壁纸"
+                android:textAppearance="@style/TextAppearance.Material3.TitleSmall"
+                android:textColor="?attr/colorOnSurfaceVariant" />
+
+        </LinearLayout>
+
+    </FrameLayout>
+
+</com.google.android.material.card.MaterialCardView>

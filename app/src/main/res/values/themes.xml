@@ -11,4 +11,13 @@
         <item name="android:windowLightNavigationBar">true</item>
     </style>
 
+    <!-- 输入框统一样式：52dp 高度配 26dp 四角圆角＝左右半圆，与按钮胶囊外形一致 -->
+    <style name="Widget.App.TextInputLayout.Pill"
+        parent="Widget.Material3.TextInputLayout.OutlinedBox.Dense">
+        <item name="boxCornerRadiusTopStart">26dp</item>
+        <item name="boxCornerRadiusTopEnd">26dp</item>
+        <item name="boxCornerRadiusBottomStart">26dp</item>
+        <item name="boxCornerRadiusBottomEnd">26dp</item>
+    </style>
+
 </resources>

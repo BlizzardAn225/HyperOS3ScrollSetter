@@ -4,7 +4,7 @@ import java.lang.reflect.Method
 
 /**
  * Shizuku 命令执行封装：反射调用 Shizuku.newProcess 在 shell 身份下跑命令。
- * exec 等待退出并返回退出码（异常返回 -1）；get 额外读取 stdout。
+ * exec 等待退出并返回退出码（异常返回 -1）。
  */
 object ShizukuRunner {
 
@@ -29,18 +29,6 @@ object ShizukuRunner {
             process.waitFor()
         } catch (e: Exception) {
             -1
-        }
-    }
-
-    fun get(vararg args: String): String {
-        return try {
-            val process = newProcess!!.invoke(null, args, null, null) as Process
-            val result = process.inputStream.bufferedReader().use { it.readText().trim() }
-            process.waitFor()
-            process.destroy()
-            result
-        } catch (e: Exception) {
-            ""
         }
     }
 }

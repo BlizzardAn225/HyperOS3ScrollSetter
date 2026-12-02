@@ -1,9 +1,39 @@
 package com.blizzard225.wallpapersetter
 
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 
 /** 壁纸压暗（transformColor）的逆运算：设置前把壁纸提亮，压暗后表现为原图 */
 object AntiDarkenCompensator {
+
+    /**
+     * 亮图预判（方案4-①）：复刻引擎 MiuiWallpaperColors 的亮图判定——
+     * BT.601 灰度、全图统计、约 112px 降采样后计算，>60% 像素灰度 ≥0.8 即亮图。
+     * 亮图会被打上 bright hint → uDarken 本来就是 false → 无需补偿。
+     */
+    fun isBrightImage(src: Bitmap): Boolean {
+        val step = maxOf(1, maxOf(src.width, src.height) / 112)
+        var bright = 0
+        var total = 0
+        var y = 0
+        while (y < src.height) {
+            var x = 0
+            while (x < src.width) {
+                val p = src.getPixel(x, y)
+                val r = ((p shr 16) and 0xFF) / 255f
+                val g = ((p shr 8) and 0xFF) / 255f
+                val b = (p and 0xFF) / 255f
+                if (0.299f * r + 0.587f * g + 0.114f * b >= 0.8f) {
+                    bright++
+                }
+                total++
+                x += step
+            }
+            y += step
+        }
+        if (total == 0) return true
+        return bright.toFloat() / total > 0.6f
+    }
 
     /**
      * 构建 reverseLut：reverseLut[k] = 输入明度 z_X（0..1），使得
@@ -41,8 +71,10 @@ object AntiDarkenCompensator {
      * 每个像素：
      *   (1) 原图 HSV(h, s, v)
      *   (2) z_X = reverseLut(v) —— 使 (1.1z_X - 0.1z_X²)(1 - 0.1z_X) = v
-     *   (3) s_X = s / 0.98（因为正向把饱和度乘 0.98）
-     *   (4) 输出 X = hsv2rgb(h, s_X, z_X)
+     *   (3) 饱和度不补偿（原 /0.98 已去掉：2% 收益小，封顶 1 反使高饱和色欠补偿）
+     *   (4) 输出 X = hsv2rgb(h, s, z_X)
+     *
+     * 输出位图透传源色空间标记（方案2：防 P3 通道值被错标回 sRGB）。
      */
     fun compensate(src: Bitmap): Bitmap {
         val w = src.width
@@ -82,15 +114,12 @@ object AntiDarkenCompensator {
                 zX = reverseLut[((vOrig / 0.9f) * 255f).toInt().coerceIn(0, 255)]
             }
 
-            // s_X：补偿饱和度（上限 1 防溢出）
-            val satX = (sat / 0.98f).coerceAtMost(1f)
-
-            // HSV(h, satX, zX) → RGB
+            // HSV(h, sat, z_X) → RGB（饱和度不补偿）
             val hi = (hue * 6f).toInt()
             val f = hue * 6f - hi
-            val pVal = zX * (1f - satX)
-            val qVal = zX * (1f - f * satX)
-            val tVal = zX * (1f - (1f - f) * satX)
+            val pVal = zX * (1f - sat)
+            val qVal = zX * (1f - f * sat)
+            val tVal = zX * (1f - (1f - f) * sat)
 
             val (rF, gF, bF) = when (hi % 6) {
                 0 -> Triple(zX, tVal, pVal)
@@ -107,7 +136,10 @@ object AntiDarkenCompensator {
                     (bF.coerceIn(0f, 1f) * 255f).toInt()
         }
 
-        val result = Bitmap.createBitmap(w, h, src.config ?: Bitmap.Config.ARGB_8888)
+        val colorSpace = src.colorSpace
+            ?: ColorSpace.get(ColorSpace.Named.SRGB)
+        val result = Bitmap.createBitmap(
+            w, h, src.config ?: Bitmap.Config.ARGB_8888, true, colorSpace)
         result.setPixels(pixels, 0, w, 0, 0, w, h)
         return result
     }

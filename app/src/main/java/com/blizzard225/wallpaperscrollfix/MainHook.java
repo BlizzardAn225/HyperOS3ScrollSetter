@@ -7,15 +7,23 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.provider.Settings;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
+
+import com.blizzard225.wallpapersetter.AppContracts;
+import com.blizzard225.wallpapersetter.BuildConfig;
+
+import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -26,7 +34,7 @@ import io.github.libxposed.api.XposedModuleInterface;
  *   com.miui.miwallpaper   → {@link WallpaperHostHook}（OS3/OS4 分支）
  *   com.android.thememanager → {@link ThemeHostHook}
  *   com.miui.aod           → {@link AodHostHook}
- *   system_server（scope 含 android）→ {@link WallpaperZoomFix}（方案A 抖动修复）
+ *   system_server（scope 含 system）→ {@link WallpaperZoomFix}（方案A 抖动修复）
  * 本类同时持有跨宿主共享的状态与工具方法。
  *
  * 与旧版（de.robv IXposedHookLoadPackage）的差异：
@@ -45,22 +53,54 @@ public class MainHook extends XposedModule {
     static final String WALLPAPER_PKG = "com.miui.miwallpaper";
     static final String THEME_PKG = "com.android.thememanager";
     static final String AOD_PKG = "com.miui.aod";
+    private static final String SYSTEM_UI_PKG = "com.android.systemui";
     static final String TAG = "WallpaperScrollFix";
     static final String SCROLL_KEY = "pref_key_wallpaper_screen_scrolled_span";
     private static final String CHANNEL_ID = "wallpaper_scroll_fix";
 
-    // 防压暗开关：APP 勾选状态经广播同步到此进程，并持久化到 Settings.Secure
-    private static final String ACTION_UPDATE_ANTI_DARKEN =
-            "com.blizzard225.wallpapersetter.ACTION_UPDATE_ANTI_DARKEN";
     // 分模式壁纸写入：APP 经 FileProvider 交图，本进程直调 MIUI 内部 API 落地
     private static final String ACTION_APPLY_WALLPAPER_MODE =
             "com.blizzard225.wallpapersetter.ACTION_APPLY_WALLPAPER_MODE";
-    static final String ANTI_DARKEN_KEY = "wallpaper_anti_darken_enabled";
-    static volatile boolean sAntiDarkenEnabled = false;
+    // 视频壁纸写入：APP 经 FileProvider 交视频+缩略图，本进程直调官方视频应用链
+    private static final String ACTION_APPLY_WALLPAPER_VIDEO =
+            "com.blizzard225.wallpapersetter.ACTION_APPLY_WALLPAPER_VIDEO";
+    // 重启壁纸 APP：宿主内自杀（系统检测绑定断开后自动重绑拉起）
+    private static final String ACTION_RESTART_WALLPAPER =
+            "com.blizzard225.wallpapersetter.ACTION_RESTART_WALLPAPER";
+    // 远端偏好决定下次启动的模式。广播保留 Secure 镜像供迁移和旧版本使用。
+    private static final String ACTION_UPDATE_FORCE_EFFECT =
+            "com.blizzard225.wallpapersetter.ACTION_UPDATE_FORCE_EFFECT";
+    // 磨砂/模糊半径高级设置：广播随附数值，运行期热更新（无需重启壁纸）
+    private static final String ACTION_UPDATE_BLUR_RADIUS =
+            "com.blizzard225.wallpapersetter.ACTION_UPDATE_BLUR_RADIUS";
+    // 壁纸状态查询：APP 查询当前壁纸类型（getter 受 READ_WALLPAPER/白名单门禁，
+    // 普通 app 无权直读，由本进程代查回传），效果卡片按"静态壁纸才显示"联动
+    private static final String ACTION_QUERY_WALLPAPER_STATE =
+            "com.blizzard225.wallpapersetter.ACTION_QUERY_WALLPAPER_STATE";
+    private static final String ACTION_WALLPAPER_STATE =
+            "com.blizzard225.wallpapersetter.ACTION_WALLPAPER_STATE";
+    // 模块与 setter app 的共享契约常量（各 Applier 经 MainHook 引用，避免重复定义）
+    static final String SETTER_PKG = "com.blizzard225.wallpapersetter";
+    /** 写入结果回传 setter app（hook 进程 Toast 被系统屏蔽，成败由 app 侧提示并清缓存） */
+    static final String ACTION_APPLY_RESULT =
+            "com.blizzard225.wallpapersetter.ACTION_APPLY_RESULT";
+    static final String MIUI_MGR_CLASS = "com.miui.miwallpaper.MiuiWallpaperManager";
+    private static final String FORCE_EFFECT_KEY = "wallpaper_force_effect_enabled";
+    private static final String MODE_PREFS = "wallpaper_effect_prefs";
+    private static final String EFFECT_MODE_KEY = "wallpaper_effect_mode";
+    private static final int MODE_DEFAULT = 0;
+    static final int MODE_ENHANCED = 1;
+    private static final int MODE_FORCE = 2;
+    static volatile int sEffectMode = MODE_DEFAULT;
+    static volatile boolean sForceEffectEnabled = false;
+    /** 壁纸宿主探测结果（null=未知）：App 经状态查询广播展示"当前工作在" */
+    static volatile Boolean sWallpaperHostOs4 = null;
 
     static final ThreadLocal<Boolean> sIsLockscreenWallpaper = new ThreadLocal<>();
 
     private static volatile MainHook sInstance;
+    private static boolean hostReceiverRegistered;
+    private String moduleProcessName;
 
     public MainHook() {
         sInstance = this;
@@ -96,15 +136,68 @@ public class MainHook extends XposedModule {
     // ================================================================
     @Override
     public void onModuleLoaded(@NonNull ModuleLoadedParam param) {
-        log("loaded into " + param.getProcessName()
+        moduleProcessName = param.getProcessName();
+        SharedPreferences effectPrefs = remoteEffectPrefs();
+        sEffectMode = configuredMode(effectPrefs);
+        sForceEffectEnabled = sEffectMode == MODE_FORCE;
+        // 半径覆盖只作用于壁纸进程，其余 scope 进程不加载（避免每进程一条无用日志）
+        if (isWallpaperProcess(moduleProcessName)) {
+            loadBlurRadiusConfig(effectPrefs);
+        }
+        log("loaded into " + moduleProcessName
                 + " framework=" + getFrameworkName() + " " + getFrameworkVersion()
                 + " api=" + getApiVersion()
                 + " capSystem=" + hasProp(PROP_CAP_SYSTEM)
-                + " capRemote=" + hasProp(PROP_CAP_REMOTE));
+                + " capRemote=" + hasProp(PROP_CAP_REMOTE)
+                + " effectMode=" + sEffectMode);
     }
 
     private boolean hasProp(long prop) {
         return (getFrameworkProperties() & prop) != 0;
+    }
+
+    /** 远程偏好组单次获取（档位与半径共用，进程启动读取一次）。 */
+    private SharedPreferences remoteEffectPrefs() {
+        if (!hasProp(PROP_CAP_REMOTE)) {
+            return null;
+        }
+        try {
+            return getRemotePreferences(MODE_PREFS);
+        } catch (RuntimeException | LinkageError failure) {
+            logError("could not read wallpaper effect preferences", failure);
+            return null;
+        }
+    }
+
+    /** 启动快照：远程偏好里的半径值（App 保存经同一 group 提交）。 */
+    private void loadBlurRadiusConfig(SharedPreferences prefs) {
+        if (prefs == null) {
+            BlurRadiusConfig.load(null);
+            return;
+        }
+        try {
+            BlurRadiusConfig.load(prefs);
+        } catch (RuntimeException | LinkageError failure) {
+            logError("could not read blur radius preferences", failure);
+            BlurRadiusConfig.load(null);
+        }
+    }
+
+    private int configuredMode(SharedPreferences prefs) {
+        if (prefs == null) {
+            return MODE_DEFAULT;
+        }
+        try {
+            int mode = prefs.getInt(EFFECT_MODE_KEY, MODE_DEFAULT);
+            return mode >= MODE_DEFAULT && mode <= MODE_FORCE ? mode : MODE_DEFAULT;
+        } catch (RuntimeException | LinkageError failure) {
+            logError("could not read wallpaper effect mode", failure);
+            return MODE_DEFAULT;
+        }
+    }
+
+    private static boolean isWallpaperProcess(String processName) {
+        return WALLPAPER_PKG.equals(processName) || processName.startsWith(WALLPAPER_PKG + ':');
     }
 
     // ================================================================
@@ -117,8 +210,21 @@ public class MainHook extends XposedModule {
         String pkg = param.getPackageName();
         ClassLoader cl = param.getDefaultClassLoader();
         if (WALLPAPER_PKG.equals(pkg)) {
-            if (isOs4Host(cl)) {
-                WallpaperHostHook.hookWallpaperPkgOs4(cl);
+            if (WALLPAPER_PKG.equals(moduleProcessName)) {
+                registerWallpaperControl(cl);
+            }
+            sWallpaperHostOs4 = isOs4Host(cl);
+            if (sWallpaperHostOs4) {
+                boolean hookLockscreenEffects = sEffectMode != MODE_DEFAULT;
+                WallpaperHostHook.hookWallpaperPkgOs4(cl, hookLockscreenEffects);
+                if (WALLPAPER_PKG.equals(moduleProcessName)) {
+                    if (hookLockscreenEffects) {
+                        WallpaperModePolicy.install(cl);
+                        DarkWallpaperStreamFix.install(cl);
+                        TabletWallpaperWakeFix.install(cl);
+                    }
+                    IndependentLockVisibility.install(cl);
+                }
             } else {
                 WallpaperHostHook.hookWallpaperPkg(cl);
             }
@@ -126,6 +232,10 @@ public class MainHook extends XposedModule {
             ThemeHostHook.hookThemePkg(cl);
         } else if (AOD_PKG.equals(pkg)) {
             AodHostHook.hookAodApp(cl);
+        } else if (SYSTEM_UI_PKG.equals(pkg)
+                && SYSTEM_UI_PKG.equals(moduleProcessName)
+                && !WallpaperZoomFix.detectFoldOrTablet(cl)) {
+            WallpaperAodOffsetFix.install(cl);
         }
     }
 
@@ -139,6 +249,36 @@ public class MainHook extends XposedModule {
     public void onSystemServerStarting(@NonNull SystemServerStartingParam param) {
         log("hooked into system_server");
         WallpaperZoomFix.install(param.getClassLoader());
+    }
+
+    private void registerWallpaperControl(ClassLoader loader) {
+        try {
+            Method application = XH.findMethodExact(XH.findClass("android.app.ActivityThread", loader),
+                    "currentApplication");
+            Handler mainHandler = new Handler(Looper.getMainLooper());
+            mainHandler.post(new Runnable() {
+                private int attempts;
+
+                @Override
+                public void run() {
+                    try {
+                        Object current = application.invoke(null);
+                        if (current instanceof Context context
+                                && WALLPAPER_PKG.equals(context.getPackageName())) {
+                            registerHostReceivers(context);
+                        } else if (++attempts < 8) {
+                            mainHandler.postDelayed(this, 250L);
+                        } else {
+                            log("wallpaper control receiver unavailable: application not ready");
+                        }
+                    } catch (ReflectiveOperationException | RuntimeException failure) {
+                        logError("wallpaper control receiver unavailable", failure);
+                    }
+                }
+            });
+        } catch (RuntimeException | LinkageError failure) {
+            logError("wallpaper control receiver scheduling failed", failure);
+        }
     }
 
     // ================================================================
@@ -157,28 +297,48 @@ public class MainHook extends XposedModule {
     }
 
     // ================================================================
-    // 共享工具：随屏滚动开关看门狗 / 防压暗开关广播同步
+    // 共享工具：随屏滚动开关看门狗 / 宿主广播（写入、重启、强制效果）
     // ================================================================
 
-    // 防压暗开关 + 分模式壁纸写入：接收 setter app 的广播
-    static void registerAntiDarkenReceiver(final Context context) {
+    // 处理 app 发来的显式操作，默认模式也需要这个接收器。
+    private static synchronized void registerHostReceivers(final Context context) {
+        if (hostReceiverRegistered) {
+            return;
+        }
         try {
             IntentFilter filter = new IntentFilter();
-            filter.addAction(ACTION_UPDATE_ANTI_DARKEN);
             filter.addAction(ACTION_APPLY_WALLPAPER_MODE);
+            filter.addAction(ACTION_APPLY_WALLPAPER_VIDEO);
+            filter.addAction(ACTION_RESTART_WALLPAPER);
+            filter.addAction(ACTION_UPDATE_FORCE_EFFECT);
+            filter.addAction(ACTION_UPDATE_BLUR_RADIUS);
+            filter.addAction(ACTION_QUERY_WALLPAPER_STATE);
             BroadcastReceiver receiver = new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context ctx, Intent intent) {
                     String action = intent.getAction();
                     if (ACTION_APPLY_WALLPAPER_MODE.equals(action)) {
                         WallpaperDarkApplier.apply(context, intent);
-                        return;
+                    } else if (ACTION_APPLY_WALLPAPER_VIDEO.equals(action)) {
+                        WallpaperVideoApplier.apply(context, intent);
+                    } else if (ACTION_RESTART_WALLPAPER.equals(action)) {
+                        log("[Restart]: suicide for rebirth (pid=" + Process.myPid() + ")");
+                        Process.killProcess(Process.myPid());
+                    } else if (ACTION_UPDATE_FORCE_EFFECT.equals(action)) {
+                        int mode = intent.getIntExtra("effect_mode", -1);
+                        if (mode >= MODE_DEFAULT && mode <= MODE_FORCE) {
+                            Settings.Secure.putInt(context.getContentResolver(), EFFECT_MODE_KEY, mode);
+                            Settings.Secure.putInt(context.getContentResolver(), FORCE_EFFECT_KEY,
+                                    mode == MODE_FORCE ? 1 : 0);
+                            // 档位进程启动时读远程偏好一次，换档需重启壁纸进程生效
+                            log("effect mode saved=" + mode + ", active=" + sEffectMode
+                                    + " (restart wallpaper to apply)");
+                        }
+                    } else if (ACTION_UPDATE_BLUR_RADIUS.equals(action)) {
+                        BlurRadiusConfig.updateFromIntent(intent);
+                    } else if (ACTION_QUERY_WALLPAPER_STATE.equals(action)) {
+                        queryWallpaperState(context);
                     }
-                    boolean enabled = intent.getBooleanExtra("enabled", false);
-                    sAntiDarkenEnabled = enabled;
-                    Settings.Secure.putInt(
-                            context.getContentResolver(), ANTI_DARKEN_KEY, enabled ? 1 : 0);
-                    log("antiDarken updated -> " + enabled);
                 }
             };
             if (Build.VERSION.SDK_INT >= 33) {
@@ -186,9 +346,61 @@ public class MainHook extends XposedModule {
             } else {
                 context.registerReceiver(receiver, filter);
             }
-            log("registerAntiDarkenReceiver OK");
+            hostReceiverRegistered = true;
+            log("registerHostReceivers OK");
         } catch (Throwable t) {
-            logError("registerAntiDarkenReceiver failed", t);
+            logError("registerHostReceivers failed", t);
+        }
+    }
+
+    /**
+     * 代查当前壁纸类型回传 setter app（效果卡片"静态壁纸才显示"的判定源）。
+     * getMiuiWallpaperType 为 binder getter（READ_WALLPAPER/白名单门禁，app 无权直读），
+     * 本进程直调无碍；查不到的端回传 null（app 侧按未知处理）。
+     */
+    private static void queryWallpaperState(final Context context) {
+        // The working mode is a process snapshot and does not depend on the wallpaper service.
+        sendWallpaperState(context, false, null, null);
+        if (!wallpaperTypesQueryRunning.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            String home = null;
+            String lock = null;
+            try {
+                Class<?> mgrClass = XH.findClass(MIUI_MGR_CLASS, context.getClassLoader());
+                Object mgr = WallpaperDarkApplier.ensureManagerReady(context, mgrClass);
+                Object t1 = XH.callMethod(mgr, "getMiuiWallpaperType", 1);
+                Object t2 = XH.callMethod(mgr, "getMiuiWallpaperType", 2);
+                home = t1 instanceof String ? (String) t1 : null;
+                lock = t2 instanceof String ? (String) t2 : null;
+                log("[QueryState]: type_home=" + home + " type_lock=" + lock);
+            } catch (Throwable t) {
+                logError("[QueryState]: failed", t);
+            }
+            sendWallpaperState(context, true, home, lock);
+            wallpaperTypesQueryRunning.set(false);
+        }, "ws-query-state").start();
+    }
+
+    private static final AtomicBoolean wallpaperTypesQueryRunning = new AtomicBoolean();
+
+    private static void sendWallpaperState(Context context, boolean typesIncluded,
+                                           String home, String lock) {
+        try {
+            Intent result = new Intent(ACTION_WALLPAPER_STATE)
+                    .setPackage(SETTER_PKG)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
+            result.putExtra(AppContracts.HOST_TYPES_INCLUDED, typesIncluded);
+            if (typesIncluded) {
+                result.putExtra("type_home", home);
+                result.putExtra("type_lock", lock);
+            }
+            Boolean hostOs4 = sWallpaperHostOs4;
+            result.putExtra("host_os4", hostOs4 == null ? -1 : (hostOs4 ? 1 : 0));
+            result.putExtra("effect_mode", sEffectMode);
+            result.putExtra(AppContracts.HOST_MODULE_VERSION, BuildConfig.VERSION_CODE);
+            context.sendBroadcast(result);
+        } catch (Throwable t) {
+            logError("[QueryState]: sendResult failed", t);
         }
     }
 

@@ -1,4 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="xposed_description">在澎湃OS3/4上设置随屏滚动壁纸。Fix wallpaper scroll on HyperOS3/4 and set wallpapers</string>
+    <string name="effect_mode_default">默认</string>
+    <string name="effect_mode_enhanced">增强</string>
+    <string name="effect_mode_force">强制</string>
+    <string name="wallpaper_apply_both">同时设置桌面+锁屏</string>
+    <string name="wallpaper_anti_darken">防压暗</string>
+    <string name="wallpaper_anti_darken_hint">逆运算补偿，部分图片可能出现色偏</string>
+    <string name="effect_mode_default_hint">壁纸效果按原生方式执行，设置效果后，手机随屏滚动可能失效，平板的壁纸效果没有动画。</string>
+    <string name="effect_mode_enhanced_hint">强制壁纸效果动画播放，锁屏壁纸不会跟随桌面壁纸移动，适用于锁屏和桌面不同壁纸。浅色/深色壁纸切换后，由于引擎重建纹理，第一次亮屏时，效果动画会卡一下。</string>
+    <string name="effect_mode_force_hint">强制壁纸效果动画播放，锁屏壁纸强制跟随桌面壁纸移动，适用于锁屏和桌面相同壁纸。</string>
+    <string name="effect_mode_restart_wallpaper">重启「壁纸」后生效</string>
+    <string name="effect_mode_sync_failed">模式同步失败。请在设置中手动「重启壁纸」。</string>
 </resources>

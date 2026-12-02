@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.widget.Toast
 
 /**
  * 随屏滚动 / 壁纸缩放 的 shell 命令与执行、复制入口。
@@ -12,9 +11,9 @@ import android.widget.Toast
  */
 object WallpaperCommands {
 
-    // 与 Shizuku 自动执行（enableScroll 循环）逐拍一致：
-    // 共 4 秒、每 0.5 秒写一次设置（9 次），第 3 次写入后（约 1 秒）杀壁纸进程，
-    // 之后继续写 3 秒，防止壁纸进程重启后把设置改回
+    // 与 Shizuku 自动执行（enableScroll 循环）节奏一致（非严格逐拍）：共约 4 秒、
+    // 每 0.5 秒写一次设置（9 次），第 3 次写入后（约 1 秒）杀壁纸进程，之后继续写
+    // 约 3 秒，防止壁纸进程重启后把设置改回；循环版按 elapsed 计时，拍数略有浮动
     private val SCROLL_COMMAND = listOf(
         "i=0",
         "while [ \$i -lt 9 ]; do",
@@ -36,7 +35,7 @@ object WallpaperCommands {
      * 执行中 Shizuku 掉线（exec 返回 -1）时中止并回调 onShizukuFailed。
      */
     fun enableScroll(activity: Activity, onShizukuFailed: () -> Unit = {}) {
-        Toast.makeText(activity, "正在执行，请稍候...", Toast.LENGTH_SHORT).show()
+        AppToasts.show(activity, "正在执行，请稍候...")
 
         Thread {
             try {
@@ -78,7 +77,7 @@ object WallpaperCommands {
                     if (shizukuBroken) {
                         onShizukuFailed()
                     } else {
-                        Toast.makeText(activity, "随屏滚动已开启", Toast.LENGTH_LONG).show()
+                        AppToasts.show(activity, "随屏滚动已开启")
                     }
                 }
 
@@ -93,11 +92,7 @@ object WallpaperCommands {
     /** 未授权 Shizuku：复制与自动执行一致的命令 */
     fun copyScrollCommand(activity: Activity) {
         copyToClipboard(activity, "Shizuku 命令", SCROLL_COMMAND)
-        Toast.makeText(
-            activity,
-            "命令已复制到剪贴板！\n请在 Shizuku 终端中执行。",
-            Toast.LENGTH_LONG
-        ).show()
+        AppToasts.show(activity, "命令已复制到剪贴板！\n请在 Shizuku 终端中执行。")
     }
 
     /**
@@ -105,19 +100,15 @@ object WallpaperCommands {
      * Shizuku 掉线（exec 返回 -1）时回调 onShizukuFailed。
      */
     fun setWallpaperZoom(activity: Activity, enabled: Boolean, onShizukuFailed: () -> Unit = {}) {
-        Toast.makeText(activity, "正在执行，请稍候...", Toast.LENGTH_SHORT).show()
+        AppToasts.show(activity, "正在执行，请稍候...")
 
         Thread {
             val code = ShizukuRunner.exec(*zoomArgs(enabled))
             activity.runOnUiThread {
                 when {
                     code == -1 -> onShizukuFailed()
-                    code == 0 -> Toast.makeText(
-                        activity,
-                        if (enabled) "壁纸缩放已开启" else "壁纸缩放已关闭",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    else -> Toast.makeText(activity, "执行失败（exit=$code）", Toast.LENGTH_LONG).show()
+                    code == 0 -> AppToasts.show(activity, if (enabled) "壁纸缩放已开启" else "壁纸缩放已关闭")
+                    else -> AppToasts.show(activity, "执行失败（exit=$code）")
                 }
             }
         }.start()
@@ -126,11 +117,7 @@ object WallpaperCommands {
     /** 未授权 Shizuku：复制开启/关闭壁纸缩放的命令 */
     fun copyZoomCommand(activity: Activity, enabled: Boolean) {
         copyToClipboard(activity, "Shizuku 命令", zoomArgs(enabled).joinToString(" "))
-        Toast.makeText(
-            activity,
-            "命令已复制到剪贴板！\n请在 Shizuku 终端中执行。",
-            Toast.LENGTH_LONG
-        ).show()
+        AppToasts.show(activity, "命令已复制到剪贴板！\n请在 Shizuku 终端中执行。")
     }
 
     private fun copyToClipboard(context: Context, label: String, text: String) {

@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- 分模式壁纸写入的待应用图片（MainActivity.encodeToCache） -->
+    <!-- 分模式壁纸写入的待应用图片（ModeWallpaperController.encodeToCache） -->
     <cache-path
         name="wallpaper_apply"
         path="wallpaper_apply/" />
+    <!-- 视频壁纸写入的待应用视频+缩略图（MainActivity.dispatchVideoApply） -->
+    <cache-path
+        name="video_apply"
+        path="video_apply/" />
 </paths>

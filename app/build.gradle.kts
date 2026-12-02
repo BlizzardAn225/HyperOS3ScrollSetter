@@ -14,7 +14,7 @@ android {
             val output = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
 
             output.outputFileName =
-                "WallpaperSetter_v${versionName}_release.apk"
+                "WallpaperSetter_v${versionName}_API102_release.apk"
         }
     }
 
@@ -22,8 +22,8 @@ android {
         applicationId = "com.blizzard225.wallpapersetter"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1800
-        versionName = "1.8.0"
+        versionCode = 11000
+        versionName = "1.10.0"
     }
 
     buildTypes {
@@ -34,6 +34,10 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {
